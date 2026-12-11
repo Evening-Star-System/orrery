@@ -54,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
         help="a glob matching many profiles; reconcile each and roll up into one fleet verdict",
     )
     parser.add_argument("--ssh", metavar="HOST", help="measure a remote host (ssh alias) read-only")
+    parser.add_argument("--via", metavar="HOP[,HOP]", default="",
+                        help="with --ssh: reach the host through these ssh aliases, in order")
     parser.add_argument(
         "--format",
         choices=["human", "json", "prometheus"],
@@ -77,7 +79,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     fmt = "json" if args.json else args.format
-    box = SshBox(args.ssh) if args.ssh else None
+    via = [h for h in args.via.split(",") if h]
+    box = SshBox(args.ssh, via=via) if args.ssh else None
 
     if args.profiles is not None:
         return _run_fleet(args, fmt, box)

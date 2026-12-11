@@ -109,22 +109,53 @@ class SshBox:
     cannot become a remote flag or be injected into the remote shell. Reads are
     bounded so a large or special file cannot stall a run. The host is an ssh alias;
     ssh config resolves the address, user, and key.
+
+    `via` is an ordered chain of jump aliases for a box that is reachable only through
+    another box: `SshBox("app", via=["hop"])` runs `ssh hop ssh app <command>`, so the hop
+    uses its OWN key and config for the last leg. That keeps a deliberate trust direction
+    intact (the measuring box dials out; nothing dials back). The command is quoted once per
+    level. Every alias is validated so a profile value cannot become an ssh option.
     """
 
-    def __init__(self, host: str, timeout: int = 8, runner=None):
+    _ALIAS_OK = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+    def __init__(self, host: str, timeout: int = 8, runner=None, via=()):
+        chain = [*via, host]
+        for alias in chain:
+            if (not isinstance(alias, str) or not alias or alias.startswith("-")
+                    or not set(alias) <= self._ALIAS_OK):
+                raise ValueError(f"not an ssh alias: {alias!r}")
         self.host = host
+        self.via = tuple(via)
         self.timeout = int(timeout)
         self._runner = runner or self._ssh_run
 
+    def command_for(self, remote_cmd: str) -> tuple[str, str]:
+        """(first alias, command to run there) for `remote_cmd` on the final host.
+
+        Built from the far end inward: each hop receives an `ssh` invocation whose own
+        command argument is the fully quoted command for the next level.
+        """
+        chain = [*self.via, self.host]
+        cmd = remote_cmd
+        for alias in reversed(chain[1:]):
+            cmd = " ".join([
+                "ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={self.timeout}",
+                "--", shlex.quote(alias), shlex.quote(cmd),
+            ])
+        return chain[0], cmd
+
     def _ssh_run(self, remote_cmd: str) -> tuple[int, bytes]:
+        first, cmd = self.command_for(remote_cmd)
+        depth = len(self.via) + 1
         try:
             p = subprocess.run(
                 [
                     "ssh", "-o", "BatchMode=yes",
                     "-o", f"ConnectTimeout={self.timeout}",
-                    "--", self.host, remote_cmd,
+                    "--", first, cmd,
                 ],
-                capture_output=True, timeout=self.timeout + 12,
+                capture_output=True, timeout=self.timeout * depth + 12,
             )
             return (p.returncode, p.stdout)
         except (subprocess.TimeoutExpired, OSError):

@@ -62,3 +62,58 @@ def test_paths_are_shell_quoted():
     SshBox("h", runner=f).exists("/weird path/$(rm -rf)")
     # the dangerous characters are quoted, not interpolated
     assert "'/weird path/$(rm -rf)'" in f.cmds[-1]
+
+
+# --- via: reach a box through a hop, quoted once per level -------------------------------
+
+import shlex as _shlex
+import pytest as _pytest
+
+
+def _unwrap(first, cmd, levels):
+    """Simulate each remote shell parsing its command line, returning what the far end runs."""
+    hosts = [first]
+    for _ in range(levels):
+        argv = _shlex.split(cmd)
+        assert argv[0] == "ssh" and "BatchMode=yes" in argv and "--" in argv
+        i = argv.index("--")
+        hosts.append(argv[i + 1])
+        assert len(argv) == i + 3, argv  # exactly: alias, one command argument
+        cmd = argv[i + 2]
+    return hosts, cmd
+
+
+def test_via_zero_hops_is_unchanged():
+    box = SshBox("h")
+    assert box.command_for("test -e /x") == ("h", "test -e /x")
+
+
+def test_via_one_hop_runs_the_same_command_at_the_far_end():
+    box = SshBox("app", via=["hop"])
+    inner = "test -f '/etc/a b' && head -c 1000001 '/etc/a b'"
+    first, cmd = box.command_for(inner)
+    hosts, final = _unwrap(first, cmd, 1)
+    assert hosts == ["hop", "app"] and final == inner
+
+
+def test_via_two_hops_and_hostile_path_survive_every_level():
+    box = SshBox("far", via=["a", "b"])
+    hostile = "/tmp/x'; touch /pwned; echo '$(id)`id`"
+    inner = "test -e " + _shlex.quote(hostile)
+    hosts, final = _unwrap(*box.command_for(inner), 2)
+    assert hosts == ["a", "b", "far"] and final == inner
+    assert _shlex.split(final) == ["test", "-e", hostile]
+
+
+def test_via_rejects_option_shaped_or_odd_aliases():
+    for bad in ["-oProxyCommand=x", "", "a b", "a;b", "a$b"]:
+        with _pytest.raises(ValueError):
+            SshBox("app", via=[bad])
+        with _pytest.raises(ValueError):
+            SshBox(bad)
+
+
+def test_via_reads_still_go_through_the_runner():
+    f = Fake(0, b"hello")
+    box = SshBox("app", via=["hop"], runner=f)
+    assert box.read_text("/a") == "hello" and "head -c" in f.cmds[-1]
