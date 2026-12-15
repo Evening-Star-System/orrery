@@ -1,0 +1,21 @@
+Evening Star line record 0000
+
+Kind: start
+Signed by: Justin Chase Ford, the founder
+Founder's key: SHA256:bAXw20F369D/6ZderDetcknguqRXi9SgK/xkLZtQ8CM
+Founder's master key: SHA256:P/n5WuWXXCd0v1CuA8hQpSm4PweSRUchuVNC0xCHs+Y
+Signed with: the founder's key and the founder's master key.
+FOUNDING, full edition, sha256: ea9ecd35dcb0485c4ba0a63d550962c7342cbe028ba5fbf4782ada6ae82ff873
+FOUNDING, public edition, sha256: 757d27e1039ae549f906bf83c8f765423db7acf7b6f9bf7e4236ad7e85be6011
+Closing instruction, sha256: 235ab4b5962420e73f9b313884d3202e4993f087e47acb42d259117898db4671
+
+Successors, in order:
+1. Key SHA256:6LIuBPAkX5IdkxS386VzKfRDOM+YhDhPjGGQMzz5jUw, the succession kit key, for the founder or the
+   founder's heirs. Anyone else who accepts with it holds the line only as guardian for the heirs. An acceptance with it
+   says whether it is made by the founder, by an heir or as guardian; one that says none is made as guardian.
+
+Places of publication, beside the public edition: https://github.com/Evening-Star-System/orrery and
+https://github.com/master-ford/foundation.
+Waiting period: 30 days, counted from when the record that must wait is first published at a place the line has
+named, never from a date written inside it.
+Before: none. This is the first record of the line.
