@@ -9,6 +9,7 @@ from __future__ import annotations
 from .checks.base import Check
 from .checks.behavior_lock import BehaviorLockCheck
 from .checks.content_address import ContentAddressCheck
+from .checks.credential_liveness import CredentialLivenessCheck
 from .checks.declared_presence import DeclaredPresenceCheck
 from .checks.deployed_image import DeployedImageCheck
 from .checks.fleet_reach import FleetReachCheck
@@ -32,6 +33,7 @@ _REGISTRY: dict[str, Check] = {
     SessionOwnershipCheck.id: SessionOwnershipCheck(),
     MemoryHeadroomCheck.id: MemoryHeadroomCheck(),
     VaultCapabilityCheck.id: VaultCapabilityCheck(),
+    CredentialLivenessCheck.id: CredentialLivenessCheck(),
     BehaviorLockCheck.id: BehaviorLockCheck(),
     ContentAddressCheck.id: ContentAddressCheck(),
     HandoffFreshnessCheck.id: HandoffFreshnessCheck(),
