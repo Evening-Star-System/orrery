@@ -25,6 +25,7 @@ _USAGE = (
     "  lock        author behavior locks (capture a golden, probe, add)\n"
     "  standard    detect a project's stack and render its canonical CI (the operating standard)\n"
     "  audit       read the durable plan-audit (list, show, verify, export)\n"
+    "  change-check  derive every change's lifecycle stage from its files; report what is missing\n"
     "  protect     record a file's content-address so integrity can be verified\n"
     "  recover     restore a protected file to its recorded content-address\n"
     "  context     resolve the context for a working directory\n"
@@ -81,6 +82,10 @@ def main(argv: list[str] | None = None) -> int:
         from .audit.cli import main as audit_main
 
         return audit_main(rest)
+    if command == "change-check":
+        from .changes.cli import main as change_check_main
+
+        return change_check_main(rest)
     if command == "protect":
         from .integrity.cli import main as protect_main
 
