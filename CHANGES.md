@@ -13,7 +13,7 @@ in one change.md, full as a folder) and change.toml holding only what files cann
 legacy manifest makes old changes reported, never failed, until they gain new build ticks. Report mode never fails a
 run; --gate counts non-legacy failures. Stdlib only, read-only, regular files only. A blocking plan-audit verdict is
 not a passed audit; every acceptance criterion needs its own MET or GAP; emergency overrides are honoured until their
-due date. orrery/changes/{check,cli}.py, orrery/cli.py, tests/test_change_check.py (37 tests). No version bump.
+due date. orrery/changes/{check,cli}.py, orrery/cli.py, tests/test_change_check.py (51 tests). No version bump.
 
 2026-08-26 Validate each check's options, not just its id. A check now declares the top-level option
 keys it understands and which it requires, so `profile validate` (and `reconcile --strict`) flags an

@@ -255,6 +255,12 @@ def test_a_change_md_without_toml_is_checked_as_mini(tmp_path):
     assert r.tier == "trivial" and r.tier_declared
 
 
+def test_mini_results_stand_even_beside_a_later_check(tmp_path):
+    d = str(tmp_path / "c")
+    mini(d, MINI_OK[:6] + [(7, "Audit actual", "(a) real submission stored: MET. Live check after deploy: page loads")])
+    assert check.analyze(d).stage == 7
+
+
 def test_mini_stage_7_needs_a_result(tmp_path):
     d = str(tmp_path / "c")
     mini(d, MINI_OK[:6] + [(7, "Audit actual", "will check it after the deploy tomorrow")])
@@ -294,12 +300,15 @@ def test_trivial_one_liners_compliant_and_an_empty_line_is_hollow(tmp_path):
 def test_an_override_excuses_a_skipped_stage_until_its_due_date(tmp_path):
     d = str(tmp_path / "c")
     full_change(d, research=False, ticks=1, approval=False, tier=None)
+    import datetime as dt
     write(d, "change.toml", 'tier = "full"\n[[approvals]]\nstage = 4\nby = "operator"\n'
-          '[[overrides]]\nstage = 2\nby = "operator"\nreason = "outage"\ndue = "2999-01-01"\n')
+          '[[overrides]]\nstage = 2\nby = "operator"\nreason = "outage"\ndate = "%s"\ndue = "2999-01-01"\n'
+          % dt.date.today().isoformat())
     r = check.analyze(d)
     assert "STAGE_SKIPPED" not in fails(r) and any(f.code == "STAGE_OVERRIDDEN" and f.severity == "WARN" for f in r.findings)
-    write(d, "change.toml", 'tier = "full"\n[[overrides]]\nstage = 2\nby = "operator"\nreason = "outage"\ndue = "2000-01-01"\n')
-    assert "STAGE_OVERRIDDEN" in fails(check.analyze(d))
+    write(d, "change.toml", 'tier = "full"\n[[overrides]]\nstage = 2\nby = "operator"\nreason = "outage"\n'
+          'date = "2000-01-01"\ndue = "2000-01-02"\n')
+    assert "OVERRIDE_OVERDUE" in fails(check.analyze(d))
 
 
 # ---- legacy
@@ -424,3 +433,133 @@ def test_only_regular_files_are_read(tmp_path):
     os.symlink(str(tmp_path / "real.md"), str(tmp_path / "link.md"))
     (tmp_path / "real.md").write_text("x")
     assert check._read(str(tmp_path / "link.md")) is None and check._read(str(tmp_path / "real.md")) == "x"
+
+
+# ---- v3 (review round 2)
+def test_conditional_and_negated_verdicts_block(tmp_path):
+    d = str(tmp_path / "c")
+    for v in ("Verdict: not yet ready", "Verdict: do not proceed until B1 is fixed",
+              "Verdict: ready once the 3 blockers are fixed", "Verdict: ready after F1 is applied"):
+        full_change(d, ticks=1, verdict="\n" + v + "\n")
+        r = check.analyze(d)
+        assert not r.present[4] and "BUILT_BEFORE_PLAN_AUDIT" in fails(r), v
+    full_change(d, actual=False, verdict="\nVerdict: ready, no blockers.\n")
+    assert check.analyze(d).present[4]
+    full_change(d, actual=False, verdict="\nVerdict: PASS. Matches the form, not the API, if the field stays hidden.\n")
+    assert check.analyze(d).present[4]
+    full_change(d, actual=False, verdict="\nVerdict: not ready. Fix the form first.\n")
+    assert not check.analyze(d).present[4]
+
+
+def test_a_blocking_stage4_in_change_md_is_not_an_audit(tmp_path):
+    d = str(tmp_path / "c")
+    mini(d, MINI_OK[:3] + [(4, "Audit plan", "Verdict: NOT READY, do not start.")] + MINI_OK[4:])
+    r = check.analyze(d)
+    assert not r.present[4] and "BUILT_BEFORE_PLAN_AUDIT" in fails(r)
+
+
+def test_an_oversized_tasks_file_is_reported(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, audit_plan=False, actual=False)
+    write(d, "tasks.md", "# T\n## Acceptance\n- AC1 x\n" + "x" * (check.MAX_BYTES + 10) + "\n- [x] hidden\n")
+    assert "TOO_LARGE" in fails(check.analyze(d))
+
+
+def test_marks_must_be_structural_and_unambiguous(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, ticks=1, actual_marks=())
+    write(d, "tasks.md", "# T\n## Acceptance\n- a\n- b\n\n## Build\n- [x] built\n")
+    write(d, "audit-actual.md", "# Actual\n" + WORDS + "\nLegend: MET means done.\nNothing is MET until b ships.\n")
+    assert "AUDIT_INCOMPLETE" in fails(check.analyze(d))
+    write(d, "audit-actual.md", "# Actual\n" + WORDS + "\n- a MET or GAP?\n- b MET\n")
+    assert "AUDIT_INCOMPLETE" in fails(check.analyze(d))
+    write(d, "audit-actual.md", "# Actual\n" + WORDS + "\n| a | MET for the main path |\n| b | MET |\n")
+    assert check.analyze(d).stage == 7
+
+
+def test_lowercase_not_met_is_a_gap_and_fails_an_archived_change(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, ticks=1, stamp=True, actual_marks=("AC1: not MET", "AC2 MET"))
+    assert "OPEN_GAP" in fails(check.analyze(d, archived=True))
+
+
+def test_a_trivial_result_cannot_be_a_plan(tmp_path):
+    d = str(tmp_path / "c")
+    lines = ["1 Ideal: typo gone", "2 Research: one place", "3 Plan: fix it", "4 Audit: check passes",
+             "5 Build: edited", "6 Implement: committed", "7 Audit actual: will check the page looks ok after deploy"]
+    write(d, "change.md", "\n".join(lines))
+    write(d, "change.toml", 'tier = "trivial"\n')
+    assert "AUDIT_INCOMPLETE" in fails(check.analyze(d))
+
+
+def test_a_revised_acceptance_list_supersedes_the_first(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, ticks=1, actual_marks=("x MET", "y MET"))
+    write(d, "tasks.md", "# T\n- [x] built\n")
+    write(d, "proposal.md", "# P\n" + IDEAL + "## Acceptance criteria\n- a\n- b\n- c\n- d\n- e\n"
+          "## Acceptance criteria (revised; supersedes the list above)\n- x\n- y\n")
+    assert check.analyze(d).stage == 7
+
+
+def test_a_folder_with_a_change_md_declared_mini_is_still_a_mismatch(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, ticks=2, approval=False, actual=False, tier="mini")
+    write(d, "change.md", "## 1 Ideal\nfive words of real content\n")
+    r = check.analyze(d)
+    assert "TIER_MISMATCH" in fails(r) and r.ticks == 2
+
+
+def test_a_mostly_rewritten_legacy_change_is_judged_in_full_and_loses_its_grace(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, ticks=1, approval=False, actual=False, tier=None)
+    hashes = set(_hashes(d))
+    keep = sorted(os.listdir(d))[0]
+    for f in os.listdir(d):
+        if f != keep:
+            with open(os.path.join(d, f), "a") as fh:
+                fh.write("\nnew work\n")
+    r = check.analyze(d, {"legacy": True, "x_count": 1, "hashes": hashes})
+    assert not r.legacy and not r.listed and "LEGACY_REWRITTEN" in codes(r) and "NO_STAGE4_APPROVAL" in fails(r)
+
+
+def test_overrides_need_dates_and_expire(tmp_path):
+    import datetime as dt
+    today = dt.date.today().isoformat()
+    d = str(tmp_path / "c")
+    full_change(d, audit_plan=False, actual=False, ticks=1, approval=False, tier=None)
+    write(d, "change.toml", 'tier = "full"\n[[overrides]]\nstage = 4\nby = "operator"\nreason = "outage"\ndue = "9999"\n')
+    r = check.analyze(d)
+    assert "OVERRIDE_INVALID" in fails(r) and "BUILT_BEFORE_PLAN_AUDIT" in fails(r)
+    write(d, "change.toml", 'tier = "full"\n[[overrides]]\nstage = 4\nby = "operator"\nreason = "outage"\n'
+          'date = "%s"\ndue = "2999-01-01"\n' % today)
+    r = check.analyze(d)
+    assert "BUILT_BEFORE_PLAN_AUDIT" not in fails(r) and "OVERRIDE_OVERDUE" not in fails(r)
+    write(d, "change.toml", 'tier = "full"\n[[overrides]]\nstage = 4\nby = "operator"\nreason = "outage"\n'
+          'date = "2000-01-01"\ndue = "2999-01-01"\n')
+    r = check.analyze(d)
+    assert "OVERRIDE_OVERDUE" in fails(r) and "BUILT_BEFORE_PLAN_AUDIT" in fails(r)
+
+
+def test_an_analysis_error_fails_instead_of_passing_quietly(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, audit_plan=False, actual=False, ticks=1)
+    write(d, "change.toml", "x = " + "[" * 5000 + "]" * 5000 + "\n")
+    r = check.analyze(d)
+    assert r.failing()
+
+
+def test_each_mark_rule_alone(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, ticks=1, actual_marks=())
+    write(d, "tasks.md", "# T\n## Acceptance\n- a\n- b\n\n## Build\n- [x] built\n")
+    write(d, "audit-actual.md", "# Actual\n" + WORDS + "\n| a | MET (TBD) |\n| b | MET |\n")      # a placeholder alone
+    assert "AUDIT_INCOMPLETE" in fails(check.analyze(d))
+    write(d, "audit-actual.md", "# Actual\n" + WORDS + "\nOverall the change is MET.\nEverything MET.\n")  # prose alone
+    assert "AUDIT_INCOMPLETE" in fails(check.analyze(d))
+
+
+def test_an_override_without_its_date_is_refused(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, audit_plan=False, actual=False, ticks=1, approval=False, tier=None)
+    write(d, "change.toml", 'tier = "full"\n[[overrides]]\nstage = 4\nby = "operator"\nreason = "outage"\ndue = "2999-01-01"\n')
+    assert "OVERRIDE_INVALID" in fails(check.analyze(d))

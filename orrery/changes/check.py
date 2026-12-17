@@ -35,7 +35,7 @@ import stat
 import tomllib
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 
 STAGES = {1: "idealize", 2: "research", 3: "plan", 4: "audit-plan", 5: "build", 6: "implement", 7: "audit-actual"}
 TIERS = ("trivial", "mini", "full")
@@ -53,10 +53,14 @@ _TASK_AC = re.compile(r"^\s*(?:[-*+]\s*)?(?:\*\*)?AC(?:\d+)?(?:\*\*)?\s*[:\-]\s*
 _SCENARIO = re.compile(r"^#{2,6}\s*Scenario\b", re.M | re.I)
 _AC = re.compile(r"\bAC\d+\b")
 _VERDICT_LINE = re.compile(r"^[\W_]*verdict[\w ()]*?[\W_]*[:\-]\s*(.+)$", re.M | re.I)
-_BLOCKS = re.compile(r"\b(not ready|do not start|don't start|blocked|no[- ]go|rejected|not approved|fails?|stop)\b", re.I)
+_BLOCKS = re.compile(r"\b(not|don't|until|once|unless|blockers?|blocked|pending|no[- ]go|rejected|fails?|stop|after|if)\b", re.I)
+_NO_BLOCKER = re.compile(r"\b(no|zero|0)\s+blockers?\b", re.I)
 _PASSES = re.compile(r"\b(ready|approved?|go|pass(?:es|ed)?|no blockers?|sound|proceed|clean)\b", re.I)
 _STAMP = re.compile(r"\b(reviewer[_ ]session|review[_ -]run|InvocationID)\b", re.I)
-_MARK = re.compile(r"\b(MET|GAP)\b")
+_MARK = re.compile(r"\b(MET|GAP)\b(?!\s+(?:means|until|when|if|once|is|are|was|will|only|unless)\b)")
+_MARK_LINE = re.compile(r"^\s*(?:[-*+]|\d+[.)]|\||\**AC\d+)")
+_NOT_MET = re.compile(r"\bnot\s+met\b|\bGAP\b", re.I)
+_FUTURE = re.compile(r"\b(will|to be|todo|pending|later|tbd|after (?:the )?deploy)\b", re.I)
 _PLACEHOLDER = re.compile(r"\bTBD\b|\bTODO\b|MET\s*/\s*GAP|GAP\s*/\s*MET")
 _TIER_IN_MD = re.compile(r"\btier\s*[:=]\s*\**(trivial|mini|full)\b", re.I)
 _SINGLE = {k: re.compile(r"^\s*(?:#{1,6}\s*)?(?:stage\s*)?%d\b[\s.):-]*%s" % (k, n), re.I | re.M)
@@ -169,12 +173,28 @@ def has_approval(meta: dict, stage: int) -> bool:
     return any(a.get("stage") == stage and str(a.get("by", "")).strip() for a in meta.get("approvals") or [])
 
 
-def overrides(meta: dict) -> dict[int, dict]:
-    out = {}
+def _day(v) -> date | None:
+    if isinstance(v, date):
+        return v
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except ValueError:
+        return None
+
+
+def overrides(meta: dict) -> tuple[dict[int, dict], list[str]]:
+    """Valid overrides by stage, and why any were refused. An override needs a stage, who, why, the day it was given
+    and a due day for the backfill no later than the next day (the rule allows 24 hours)."""
+    out, bad = {}, []
     for o in meta.get("overrides") or []:
-        if isinstance(o.get("stage"), int) and str(o.get("by", "")).strip() and str(o.get("reason", "")).strip():
-            out[o["stage"]] = o
-    return out
+        given, due = _day(o.get("date")), _day(o.get("due"))
+        if not (isinstance(o.get("stage"), int) and str(o.get("by", "")).strip() and str(o.get("reason", "")).strip()):
+            bad.append("an override needs stage, by and reason")
+        elif given is None or due is None:
+            bad.append(f"the stage-{o.get('stage')} override needs a real date and due date (YYYY-MM-DD)")
+        else:
+            out[o["stage"]] = dict(o, due_day=min(due, given + timedelta(days=1)))
+    return out, bad
 
 
 def verdict(text: str) -> str:
@@ -182,7 +202,8 @@ def verdict(text: str) -> str:
     lines = _VERDICT_LINE.findall(text or "")
     if not lines:
         return "none"
-    last = lines[-1]
+    # the verdict is its FIRST clause; an explanation after it ("PASS. Matches x, not y") is not a condition
+    last = _NO_BLOCKER.sub(" ", re.split(r"[.;]\s|\s[-\u2013\u2014]\s", lines[-1].strip(), maxsplit=1)[0])
     if _BLOCKS.search(last):
         return "block"
     return "pass" if _PASSES.search(last) else "none"
@@ -190,7 +211,7 @@ def verdict(text: str) -> str:
 
 def _acceptance(change_dir: str, texts: list[str | None]) -> tuple[int, list[str]]:
     """(number of acceptance items found, AC ids)."""
-    body = "\n".join(b for t in texts for b in sections(t or "", _ACC_HEAD))
+    body = "\n".join((sections(t or "", _ACC_HEAD) or [""])[-1] for t in texts)
     items = len(_ITEM.findall(body))
     tasks = texts[0] or ""
     items += len(_TASK_AC.findall(tasks))
@@ -207,8 +228,10 @@ def _acceptance(change_dir: str, texts: list[str | None]) -> tuple[int, list[str
 
 def _marked(aact: str, ac_ids: list[str], n_items: int) -> tuple[bool, list[str], bool]:
     """(every criterion marked, the ids not marked, any GAP). A placeholder or both marks on one line count as none."""
-    lines = [ln for ln in (aact or "").splitlines() if _MARK.search(ln) and not _PLACEHOLDER.search(ln)]
-    gap = any(re.search(r"\bGAP\b|\bNOT MET\b", ln) for ln in lines)
+    lines = [ln for ln in (aact or "").splitlines()
+             if _MARK_LINE.match(ln) and _MARK.search(ln) and not _PLACEHOLDER.search(ln)
+             and not (re.search(r"\bMET\b", ln) and re.search(r"\bGAP\b", ln))]
+    gap = any(_NOT_MET.search(ln) for ln in lines)
     if ac_ids:
         missing = [a for a in ac_ids if not any(re.search(rf"\b{a}\b", ln) for ln in lines)]
         return not missing, missing, gap
@@ -260,7 +283,7 @@ def analyze(change_dir: str, entry: dict | None = None, archived: bool = False) 
     except Exception as e:  # a check never dies on data: the change is reported unreadable, the run goes on
         r = ChangeReport(path=change_dir, tier="full", tier_declared=False, legacy=bool(entry and entry.get("legacy")),
                          listed=entry is not None, archived=archived, stage=0)
-        r.findings.append(Finding("UNREADABLE", "WARN", f"could not analyse: {type(e).__name__}"))
+        r.findings.append(Finding("UNREADABLE", "LEGACY" if r.legacy else "FAIL", f"could not analyse: {type(e).__name__}"))
         return r
 
 
@@ -276,19 +299,42 @@ def _analyze(change_dir: str, entry: dict | None, archived: bool) -> ChangeRepor
     rep = ChangeReport(path=change_dir, tier=tier, tier_declared=declared is not None, listed=entry is not None,
                        legacy=bool(entry and entry.get("legacy")), archived=archived, stage=0)
     F = rep.findings
+    # a listed change whose frozen files were mostly replaced is a new change: decided FIRST, before any finding
+    # that depends on being listed or legacy
+    if entry is not None and entry.get("hashes"):
+        now_hashes = set()
+        for b, ds, fs in os.walk(change_dir):
+            ds[:] = [d for d in ds if not os.path.islink(os.path.join(b, d))]
+            for f in fs:
+                h = _hash(os.path.join(b, f))
+                if h:
+                    now_hashes.add(h)
+        kept = len((entry.get("hashes") or set()) & now_hashes)
+        if entry.get("hashes") and kept * 2 < len(entry["hashes"]):
+            rep.legacy = rep.listed = False
+            F.append(Finding("LEGACY_REWRITTEN", "WARN", f"only {kept} of {len(entry['hashes'])} frozen files remain: "
+                             "this legacy change has been rewritten and is judged in full"))
     for p in toml_problems:
         F.append(Finding("TOML_INVALID", "WARN", p))
     if declared is None:
         F.append(Finding("NO_TIER", "WARN" if single is not None else "INFO",
                          "no tier declared: read as " + tier.upper() + (" (a change.md change)" if single else "")))
     folder_shape = any(os.path.exists(j(n)) for n in ("design.md", "audit-plan.md", "research.md"))
-    if tier in ("trivial", "mini") and single is None and folder_shape:
+    if tier in ("trivial", "mini") and folder_shape:
         F.append(Finding("TIER_MISMATCH", "FAIL",
                          f"declared {tier} but written as a full folder: declare full, or write it as change.md"))
         tier = rep.tier = "full"
 
     p = rep.present
-    ov = overrides(meta)
+    ov, ov_bad = overrides(meta)
+    for b in ov_bad:
+        F.append(Finding("OVERRIDE_INVALID", "FAIL", b + ": not honoured"))
+    for big in ("tasks.md", "change.md"):
+        try:
+            if os.lstat(j(big)).st_size > MAX_BYTES:
+                F.append(Finding("TOO_LARGE", "FAIL", f"{big} is over {MAX_BYTES} bytes and was not fully read"))
+        except OSError:
+            pass
     if tier in ("trivial", "mini") and single is not None:
         secs, in_order = _single_sections(single)
         need = 1 if tier == "trivial" else MIN["mini_section"]
@@ -303,13 +349,17 @@ def _analyze(change_dir: str, entry: dict | None, archived: bool) -> ChangeRepor
             p[k] = filled[k]
         s7 = secs.get(7) or ""
         p[7] = filled[7] and bool((_MARK if tier == "mini" else _TRIVIAL_DONE).search(s7)) \
-            and not _PLACEHOLDER.search(s7)
+            and not _PLACEHOLDER.search(s7) and not (tier == "trivial" and _FUTURE.search(s7))
         if filled[7] and not p[7]:
             F.append(Finding("AUDIT_INCOMPLETE", "FAIL", "change.md stage 7 records no result (MET/GAP"
                              + (")" if tier == "mini" else ", or the gates passing)")))
         rep.ticks = len(_TICK.findall(single))
         p[5] = rep.ticks > 0 or (filled[5] and filled[6])
-        gap = bool(re.search(r"\bGAP\b|\bNOT MET\b", s7))
+        gap = bool(_NOT_MET.search(s7))
+        s4 = secs.get(4) or ""
+        if p[4] and (verdict(s4) == "block" or re.search(r"\b(not ready|do not start)\b", s4, re.I)):
+            p[4] = False
+            F.append(Finding("PLAN_AUDIT_BLOCKS", "INFO", "the stage-4 audit in change.md blocks the build"))
     else:
         prop, research, design, tasks = (_read(j(n)) for n in ("proposal.md", "research.md", "design.md", "tasks.md"))
         try:
@@ -371,41 +421,31 @@ def _analyze(change_dir: str, entry: dict | None, archived: bool) -> ChangeRepor
         k = 7
     rep.stage = k
 
-    today = date.today().isoformat()
+    today = date.today()
     first_missing = next((s for s in (1, 2, 3, 4) if not p.get(s)), None)
     later = [s for s in (2, 3, 4, 7) if p.get(s) and first_missing and s > first_missing]
     if later:
         o = ov.get(first_missing)
         if o:
-            due = str(o.get("due", ""))
-            sev = "FAIL" if due and due < today else "WARN"
-            F.append(Finding("STAGE_OVERRIDDEN", sev, f"stage {first_missing} skipped under an override by {o['by']}"
-                             f" ({o['reason']}); backfill due {due or 'unset'}" + (": OVERDUE" if sev == "FAIL" else "")))
+            F.append(Finding("STAGE_OVERRIDDEN", "WARN", f"stage {first_missing} skipped under an override by {o['by']}"
+                             f" ({o['reason']}); backfill due {o['due_day']}"))
         else:
             F.append(Finding("STAGE_SKIPPED", "FAIL", f"stage {first_missing} ({STAGES[first_missing]}) is missing but "
                              f"stage(s) {', '.join(map(str, later))} exist"))
-    if p[5] and not p.get(4) and 4 not in ov:
+    if p[5] and not p.get(4) and not (4 in ov and ov[4]["due_day"] >= today):
         F.append(Finding("BUILT_BEFORE_PLAN_AUDIT", "FAIL", f"built ({rep.ticks} tick(s)) with no passed plan audit"))
     if p[5] and p.get(4) and tier == "full" and not has_approval(meta, 4):
         F.append(Finding("NO_STAGE4_APPROVAL", "WARN" if rep.listed else "FAIL",
                          "full tier with no operator stage-4 approval in change.toml"
                          + (" (begun before that rule)" if rep.listed else "")))
+    for st, o in sorted(ov.items()):
+        if not p.get(st) and o["due_day"] < today:
+            F.append(Finding("OVERRIDE_OVERDUE", "FAIL", f"the stage-{st} backfill was due {o['due_day']} and is missing"))
     if archived and not p.get(7):
         F.append(Finding("ARCHIVED_UNAUDITED", "FAIL", "archived without an actual-vs-expected audit (stage 7)"))
     if archived and not p[5]:
         F.append(Finding("ARCHIVED_UNBUILT", "WARN", "archived with no recorded build"))
 
-    if rep.legacy and entry is not None:
-        now_hashes = set()
-        for b, ds, fs in os.walk(change_dir):
-            ds[:] = [d for d in ds if not os.path.islink(os.path.join(b, d))]
-            for f in fs:
-                h = _hash(os.path.join(b, f))
-                if h:
-                    now_hashes.add(h)
-        if entry.get("hashes") and not (entry["hashes"] & now_hashes):
-            rep.legacy = False
-            F.append(Finding("LEGACY_REWRITTEN", "WARN", "every file of this legacy change was replaced: judged in full"))
     if rep.legacy:
         for f in F:
             if f.severity == "FAIL":
