@@ -47,7 +47,7 @@ def mini(d, stages, tier="mini", toml=True):
 
 
 MINI_OK = [(1, "Ideal", "people see the right price at once"), (2, "Research", "two places compute it today"),
-           (3, "Plan", "one function, both callers use it"), (4, "Audit plan", "reviewer found nothing to change"),
+           (3, "Plan", "one function, both callers use it"), (4, "Audit plan", "Verdict: ready. The reviewer found nothing to change"),
            (5, "Build", "function written and both callers switched"), (6, "Implement", "deployed after the gates passed"),
            (7, "Audit actual", "AC price shown right on both pages MET")]
 
@@ -563,3 +563,88 @@ def test_an_override_without_its_date_is_refused(tmp_path):
     full_change(d, audit_plan=False, actual=False, ticks=1, approval=False, tier=None)
     write(d, "change.toml", 'tier = "full"\n[[overrides]]\nstage = 4\nby = "operator"\nreason = "outage"\ndue = "2999-01-01"\n')
     assert "OVERRIDE_INVALID" in fails(check.analyze(d))
+
+
+# ---- v4 (review round 3)
+def test_verdict_grammar(tmp_path):
+    d = str(tmp_path / "c")
+    for v, ok in (("Verdict: cannot proceed", False), ("Verdict: ready but B1 must be fixed first", False),
+                  ("Verdict: conditional go, rework B2 before build", False), ("Verdict: ready after F1 is applied", False),
+                  ("Verdict: ready, all blockers fixed", True), ("Verdict: ready (none pending)", True),
+                  ("Verdict: GO", True), ("Verdict: approved", True),
+                  ("VERDICT: APPROVE WITH FIXES. The diagnosis is right, but the cache must move", True),
+                  ("Verdict: PASS WITH FIXES", True), ("Verdict: approve with two required notes", True),
+                  ("Verdict: ready but the fixes must land first", False)):
+        full_change(d, actual=False, verdict="\n" + v + "\n")
+        assert check.analyze(d).present[4] is ok, v
+
+
+def test_a_mini_stage_4_needs_a_passing_verdict(tmp_path):
+    d = str(tmp_path / "c")
+    mini(d, MINI_OK[:3] + [(4, "Audit plan", "reviewer: three blockers open, rework needed, cannot start")] + MINI_OK[4:])
+    r = check.analyze(d)
+    assert not r.present[4] and "BUILT_BEFORE_PLAN_AUDIT" in fails(r)
+
+
+def test_not_yet_met_is_a_gap(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, ticks=1, stamp=True, actual_marks=("AC1: not yet MET", "AC2 MET"))
+    assert "OPEN_GAP" in fails(check.analyze(d, archived=True))
+
+
+def test_ticks_in_a_tasks_md_beside_change_md_count(tmp_path):
+    d = str(tmp_path / "c")
+    mini(d, MINI_OK[:3] + [(4, "Audit plan", "")])
+    write(d, "tasks.md", "- [x] built anyway\n")
+    r = check.analyze(d)
+    assert r.ticks == 1 and "BUILT_BEFORE_PLAN_AUDIT" in fails(r)
+
+
+def test_an_override_dated_in_the_future_is_refused(tmp_path):
+    d = str(tmp_path / "c")
+    full_change(d, audit_plan=False, actual=False, ticks=1, approval=False, tier=None)
+    write(d, "change.toml", 'tier = "full"\n[[overrides]]\nstage = 4\nby = "operator"\nreason = "outage"\n'
+          'date = "2099-01-01"\ndue = "2099-01-02"\n')
+    r = check.analyze(d)
+    assert "OVERRIDE_INVALID" in fails(r) and "BUILT_BEFORE_PLAN_AUDIT" in fails(r)
+
+
+def test_resumed_work_on_a_legacy_tasks_md_ends_its_grace(tmp_path):
+    root = tmp_path / "openspec"
+    c = root / "changes" / "old"
+    full_change(str(c), audit_plan=False, actual=False, ticks=1, tier=None)
+    rows = ["C\t%s\t1\t2026-01-01T00:00:00Z\tyes\t5" % c]
+    for f in sorted(os.listdir(str(c))):
+        h = hashlib.sha256(open(os.path.join(str(c), f), "rb").read().decode("utf-8", "replace").encode()).hexdigest()
+        rows.append("F\t%s\t%s\t%s\t1" % (c, f, h))
+    (tmp_path / "m.tsv").write_text("\n".join(rows) + "\n")
+    man = check.load_manifest(str(tmp_path / "m.tsv"))
+    assert check.run([str(root)], man)[0].legacy
+    with open(str(c / "tasks.md"), "a") as fh:
+        fh.write("- [ ] new work\n")
+    rep = check.run([str(root)], man)[0]
+    assert not rep.legacy and "LEGACY_REWRITTEN" in codes(rep) and "BUILT_BEFORE_PLAN_AUDIT" in fails(rep)
+
+
+def test_a_mini_stage_4_may_lead_with_its_verdict_word(tmp_path):
+    d = str(tmp_path / "c")
+    mini(d, MINI_OK[:3] + [(4, "Audit plan", "PASS with two required notes (reviewer, independent).")] + MINI_OK[4:])
+    assert check.analyze(d).present[4]
+    mini(d, MINI_OK[:3] + [(4, "Audit plan", "Not ready: the signer list resets on remount.")] + MINI_OK[4:])
+    assert not check.analyze(d).present[4]
+
+
+def test_a_listed_non_legacy_change_keeps_its_approval_grace_while_work_continues(tmp_path):
+    root = tmp_path / "openspec"
+    c = root / "changes" / "begun-before-the-rule"
+    full_change(str(c), ticks=1, approval=False, actual=False)
+    rows = ["C\t%s\t1\t2026-12-16T21:00:00Z\tno\t5" % c]
+    for f in sorted(os.listdir(str(c))):
+        h = hashlib.sha256(open(os.path.join(str(c), f), "rb").read().decode("utf-8", "replace").encode()).hexdigest()
+        rows.append("F\t%s\t%s\t%s\t1" % (c, f, h))
+    (tmp_path / "m.tsv").write_text("\n".join(rows) + "\n")
+    man = check.load_manifest(str(tmp_path / "m.tsv"))
+    with open(str(c / "tasks.md"), "a") as fh:
+        fh.write("- [x] more work\n")
+    rep = check.run([str(root)], man)[0]
+    assert rep.listed and "NO_STAGE4_APPROVAL" in codes(rep) and "NO_STAGE4_APPROVAL" not in fails(rep)

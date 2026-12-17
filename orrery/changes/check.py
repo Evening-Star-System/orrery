@@ -53,13 +53,18 @@ _TASK_AC = re.compile(r"^\s*(?:[-*+]\s*)?(?:\*\*)?AC(?:\d+)?(?:\*\*)?\s*[:\-]\s*
 _SCENARIO = re.compile(r"^#{2,6}\s*Scenario\b", re.M | re.I)
 _AC = re.compile(r"\bAC\d+\b")
 _VERDICT_LINE = re.compile(r"^[\W_]*verdict[\w ()]*?[\W_]*[:\-]\s*(.+)$", re.M | re.I)
-_BLOCKS = re.compile(r"\b(not|don't|until|once|unless|blockers?|blocked|pending|no[- ]go|rejected|fails?|stop|after|if)\b", re.I)
-_NO_BLOCKER = re.compile(r"\b(no|zero|0)\s+blockers?\b", re.I)
-_PASSES = re.compile(r"\b(ready|approved?|go|pass(?:es|ed)?|no blockers?|sound|proceed|clean)\b", re.I)
+# A verdict PASSES only when its first clause starts with a passing word and nothing negates or conditions it.
+_PASS_START = re.compile(r"^\W*(pass(?:es|ed)?|ready|approved?|go)\b", re.I)
+_QUALIFIER = re.compile(r"\b(not|no|cannot|can't|\w+n't|but|before|until|once|unless|if|conditional(?:ly)?|"
+                        r"first|pending|blocked|blockers?|rework|fix(?:es|ed)?|after|when|provided|assuming|subject)\b", re.I)
+_CLEARED = re.compile(r"\b(?:no|zero|0)\s+(?:open\s+)?blockers?\b|\ball\s+blockers?\s+(?:fixed|resolved|closed)\b|"
+                      r"\bnone\s+pending\b|\bno\s+(?:open\s+)?(?:findings|issues)\b", re.I)
+# an approval WITH fixes or notes is an approval: the author folds them into the plan (that is stage 4's "fix the plan")
+_WITH_FIXES = re.compile(r"^\s*with\s+(?:\w+\s+){0,2}(?:fixes|changes|notes|nits|edits|conditions)\b", re.I)
 _STAMP = re.compile(r"\b(reviewer[_ ]session|review[_ -]run|InvocationID)\b", re.I)
 _MARK = re.compile(r"\b(MET|GAP)\b(?!\s+(?:means|until|when|if|once|is|are|was|will|only|unless)\b)")
 _MARK_LINE = re.compile(r"^\s*(?:[-*+]|\d+[.)]|\||\**AC\d+)")
-_NOT_MET = re.compile(r"\bnot\s+met\b|\bGAP\b", re.I)
+_NOT_MET = re.compile(r"\bnot\b[^|\n]{0,24}\bmet\b|\bGAP\b", re.I)
 _FUTURE = re.compile(r"\b(will|to be|todo|pending|later|tbd|after (?:the )?deploy)\b", re.I)
 _PLACEHOLDER = re.compile(r"\bTBD\b|\bTODO\b|MET\s*/\s*GAP|GAP\s*/\s*MET")
 _TIER_IN_MD = re.compile(r"\btier\s*[:=]\s*\**(trivial|mini|full)\b", re.I)
@@ -140,7 +145,11 @@ def _single_sections(text: str) -> tuple[dict[int, str], bool]:
     for k, rx in _SINGLE.items():
         m = rx.search(text)
         if m:
-            starts.append((m.start(), k, m.end()))
+            end = m.end()
+            if m.group(0).lstrip().startswith("#"):          # a heading: the stage's body starts on the next line
+                nl = text.find("\n", end)
+                end = len(text) if nl < 0 else nl + 1
+            starts.append((m.start(), k, end))
     in_order = [k for _p, k, _e in sorted(starts)] == sorted(k for _p, k, _e in starts)
     starts.sort()
     out = {}
@@ -192,21 +201,30 @@ def overrides(meta: dict) -> tuple[dict[int, dict], list[str]]:
             bad.append("an override needs stage, by and reason")
         elif given is None or due is None:
             bad.append(f"the stage-{o.get('stage')} override needs a real date and due date (YYYY-MM-DD)")
+        elif given > date.today():
+            bad.append(f"the stage-{o.get('stage')} override is dated in the future ({given})")
         else:
             out[o["stage"]] = dict(o, due_day=min(due, given + timedelta(days=1)))
     return out, bad
 
 
-def verdict(text: str) -> str:
-    """The LAST `Verdict:` line decides: 'pass', 'block' or 'none'."""
+def verdict(text: str, first_line_counts: bool = False) -> str:
+    """The LAST `Verdict:` line decides: 'pass', 'block' or 'none'. In a change.md stage, a first line that itself
+    starts with a verdict word ("PASS with two notes") counts as the verdict line."""
     lines = _VERDICT_LINE.findall(text or "")
+    if not lines and first_line_counts:
+        first = next((ln.strip(" #*") for ln in (text or "").splitlines() if ln.strip()), "")
+        if _PASS_START.match(first) or re.match(r"^\W*(not|blocked|reject|no[- ]go|stop)\b", first, re.I):
+            lines = [first]
     if not lines:
         return "none"
     # the verdict is its FIRST clause; an explanation after it ("PASS. Matches x, not y") is not a condition
-    last = _NO_BLOCKER.sub(" ", re.split(r"[.;]\s|\s[-\u2013\u2014]\s", lines[-1].strip(), maxsplit=1)[0])
-    if _BLOCKS.search(last):
-        return "block"
-    return "pass" if _PASSES.search(last) else "none"
+    first = re.split(r"[.;]\s|\s[-\u2013\u2014]\s", lines[-1].strip(), maxsplit=1)[0]
+    rest = _CLEARED.sub(" ", first)
+    m = _PASS_START.match(rest)
+    if m and not _QUALIFIER.search(_WITH_FIXES.sub(" ", rest[m.end():])):
+        return "pass"
+    return "block" if _QUALIFIER.search(rest) or re.search(r"\b(stop|reject(?:ed)?|fails?|no[- ]go)\b", rest, re.I) else "none"
 
 
 def _acceptance(change_dir: str, texts: list[str | None]) -> tuple[int, list[str]]:
@@ -259,6 +277,8 @@ def load_manifest(path: str) -> dict:
             e = by_path.get(os.path.realpath(parts[1]))
             if e is not None:
                 e["hashes"].add(parts[3])
+                if parts[2] == "tasks.md":
+                    e["tasks_hash"] = parts[3]
     return {"by_path": by_path, "by_id": by_id} if by_path else {}
 
 
@@ -310,10 +330,13 @@ def _analyze(change_dir: str, entry: dict | None, archived: bool) -> ChangeRepor
                 if h:
                     now_hashes.add(h)
         kept = len((entry.get("hashes") or set()) & now_hashes)
-        if entry.get("hashes") and kept * 2 < len(entry["hashes"]):
+        # resumed work ends a LEGACY change's grace; a change merely begun before the approval rule keeps its own
+        tasks_changed = bool(entry.get("legacy") and entry.get("tasks_hash")) and _hash(j("tasks.md")) != entry.get("tasks_hash")
+        if entry.get("hashes") and (kept * 2 < len(entry["hashes"]) or tasks_changed):
             rep.legacy = rep.listed = False
-            F.append(Finding("LEGACY_REWRITTEN", "WARN", f"only {kept} of {len(entry['hashes'])} frozen files remain: "
-                             "this legacy change has been rewritten and is judged in full"))
+            F.append(Finding("LEGACY_REWRITTEN", "WARN", ("its tasks.md changed since the freeze" if tasks_changed else
+                             f"only {kept} of {len(entry['hashes'])} frozen files remain")
+                             + ": work resumed on this legacy change, so it is judged in full"))
     for p in toml_problems:
         F.append(Finding("TOML_INVALID", "WARN", p))
     if declared is None:
@@ -353,13 +376,17 @@ def _analyze(change_dir: str, entry: dict | None, archived: bool) -> ChangeRepor
         if filled[7] and not p[7]:
             F.append(Finding("AUDIT_INCOMPLETE", "FAIL", "change.md stage 7 records no result (MET/GAP"
                              + (")" if tier == "mini" else ", or the gates passing)")))
-        rep.ticks = len(_TICK.findall(single))
+        rep.ticks = len(_TICK.findall(single)) + len(_TICK.findall(_read(j("tasks.md")) or ""))
         p[5] = rep.ticks > 0 or (filled[5] and filled[6])
         gap = bool(_NOT_MET.search(s7))
         s4 = secs.get(4) or ""
-        if p[4] and (verdict(s4) == "block" or re.search(r"\b(not ready|do not start)\b", s4, re.I)):
+        v4 = verdict(s4, first_line_counts=True)
+        if p[4] and (v4 == "block" or (tier == "mini" and v4 != "pass")):
             p[4] = False
-            F.append(Finding("PLAN_AUDIT_BLOCKS", "INFO", "the stage-4 audit in change.md blocks the build"))
+            if v4 == "block":
+                F.append(Finding("PLAN_AUDIT_BLOCKS", "INFO", "the stage-4 audit in change.md blocks the build"))
+            else:
+                F.append(Finding("HOLLOW", "FAIL", "change.md stage 4 has no `Verdict:` line that passes"))
     else:
         prop, research, design, tasks = (_read(j(n)) for n in ("proposal.md", "research.md", "design.md", "tasks.md"))
         try:
